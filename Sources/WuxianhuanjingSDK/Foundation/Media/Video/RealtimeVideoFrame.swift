@@ -1,0 +1,38 @@
+//
+//  RealtimeVideoFrame.swift
+//  WuxianhuanjingSDK
+//
+//  Copyright (c) 2026 深圳市无限幻境科技有限公司
+//
+
+import CoreMedia
+import CoreVideo
+
+/// A video frame after SDK processing in the realtime video pipeline.
+public struct RealtimeVideoFrame: @unchecked Sendable {
+
+    /// The current frame pixel buffer.
+    ///
+    /// The pixel format follows the source pipeline. Callers may retain the buffer until asynchronous
+    /// encoding completes. Pixels retain the received frame direction; view-specific mirroring is not applied.
+    public let pixelBuffer: CVPixelBuffer
+
+    /// The current frame presentation time on the realtime video timeline.
+    ///
+    /// Timestamps may not begin at zero; use the first received frame as the recording timeline origin.
+    public let presentationTimeStamp: CMTime
+
+    /// The suggested display duration of the current frame.
+    public let duration: CMTime
+
+    /// Creates a realtime video frame for display or recording.
+    init(
+        pixelBuffer: CVPixelBuffer,
+        presentationTimeStamp: CMTime,
+        duration: CMTime = .invalid
+    ) {
+        self.pixelBuffer = pixelBuffer
+        self.presentationTimeStamp = presentationTimeStamp
+        self.duration = duration
+    }
+}

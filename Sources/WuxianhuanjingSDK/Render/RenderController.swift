@@ -1,0 +1,645 @@
+//
+//  RenderController.swift
+//  WuxianhuanjingSDK
+//
+//  Copyright (c) 2026 深圳市无限幻境科技有限公司
+//
+
+import AppKit
+
+/// Coordinates video track binding, remote frame processing, and display resources.
+@MainActor
+final class RenderController: RenderControlling {
+
+    /// Stores a displayable first-frame wait and its timeout task.
+    private final class RemoteFrameReadyWaiter {
+
+        /// The continuation completing first-frame readiness.
+        let continuation: AsyncThrowingStream<Void, any Error>.Continuation
+
+        /// The remote first-frame timeout task.
+        var timeoutTask: Task<Void, Never>?
+
+        /// Creates a remote first-frame notification context.
+        init(
+            continuation:
+                AsyncThrowingStream<Void, any Error>.Continuation
+        ) {
+            self.continuation = continuation
+        }
+    }
+
+    /// The RTC remote frame provider.
+    private let rtcManager: any RtcManaging
+
+    /// The rendering and interpolation failure handler.
+    private let errorListener: HuanjingErrorListener
+
+    /// The initial interpolation setting.
+    private let initialFrameInterpolationEnabled: Bool
+
+    /// The device and frame-size interpolation capability check.
+    private let frameInterpolationSupportChecker: RemoteVideoFramePipeline.FrameInterpolationSupportChecker
+
+    /// The remote first-frame timeout, in nanoseconds.
+    private let remoteFrameReadyTimeoutNanoseconds: UInt64
+
+    /// The bounded shared audio/video output queue and sample timeline.
+    private let remoteMediaFrameDispatcher = RealtimeMediaFrameDispatcher()
+
+    /// The token rejecting packets from previous result stream bindings.
+    private var remoteMediaStreamID: UUID?
+
+    /// The result stream whose native PCM listener is installed.
+    private var activeRemoteAudioStream: RemoteStream?
+
+    /// The current rendering revision.
+    private var renderingToken: UInt64 = 0
+
+    /// The remote frame processing and interpolation pipeline.
+    private lazy var remoteFramePipeline = RemoteVideoFramePipeline(
+        interpolationEnabled: initialFrameInterpolationEnabled,
+        outputToken: renderingToken,
+        frameInterpolationSupportChecker:
+            frameInterpolationSupportChecker,
+        outputListener: { [weak self] frame, outputToken in
+            await self?.displayRemoteFrame(
+                frame,
+                outputToken: outputToken
+            )
+        },
+        errorListener: { error in
+            HuanjingLogger.realtime.error(
+                message:
+                    "插帧已降级 (Frame Interpolation Disabled)\n└─ \(HuanjingLogger.localized("原因：", "Reason: "))\(error.message)"
+            )
+        }
+    )
+
+    /// The remote stream bound for rendering.
+    private var remoteStream: RemoteStream?
+
+    /// The remote stream currently producing frames.
+    private var activeRemoteFrameStream: RemoteStream?
+
+    /// The attached remote video view.
+    private weak var remoteView: HuanjingRealtimeVideoView?
+
+    /// The remote video content mode.
+    private var remoteContentMode = VideoContentMode.fill
+
+    /// The most recent frame retained for immediate display on attachment.
+    private var latestRemoteFrame: RealtimeVideoFrame?
+
+    /// The remote track whose view bindings and trajectories are registered.
+    private weak var registeredRemoteTrack: RealtimeVideoTrack?
+
+    /// Whether generation currently permits remote trajectory input.
+    private var interactionEnabled = false
+
+    /// The pending result stream first-frame wait.
+    private var remoteFrameReadyWaiters: [UUID: RemoteFrameReadyWaiter] = [:]
+
+    /// Whether remote frame interpolation is enabled.
+    var isFrameInterpolationEnabled: Bool {
+        get async {
+            await remoteFramePipeline.isFrameInterpolationEnabled
+        }
+    }
+
+    /// Updates generation interaction availability for the registered remote track.
+    func setInteractionEnabled(
+        _ enabled: Bool
+    ) {
+        interactionEnabled = enabled
+        refreshInteractionAvailability()
+    }
+
+    /// Enables trajectories only when generation, the remote stream, and a displayable frame are available.
+    private func refreshInteractionAvailability() {
+        guard let track = registeredRemoteTrack else { return }
+        TrajectoryRegistry.binding(for: track)?.update(
+            enabled:
+                interactionEnabled && remoteStream != nil && latestRemoteFrame != nil
+        )
+    }
+
+    /// Creates a coordinator for remote rendering, interpolation, and frame callbacks.
+    ///
+    /// - Parameters:
+    ///   - rtcManager: The RTC manager supplying remote decoded frames.
+    ///   - frameInterpolationEnabled: Whether interpolation is initially enabled.
+    ///   - frameInterpolationSupportChecker: The capability checker for interpolation dimensions.
+    ///   - remoteFrameReadyTimeoutNanoseconds: The remote first-frame timeout in nanoseconds.
+    ///   - errorListener: The callback receiving render binding runtime errors.
+    init(
+        rtcManager: any RtcManaging,
+        frameInterpolationEnabled: Bool = false,
+        frameInterpolationSupportChecker:
+            @escaping RemoteVideoFramePipeline
+            .FrameInterpolationSupportChecker = {
+                FrameInterpolationSupport.supports(size: $0)
+            },
+        remoteFrameReadyTimeoutNanoseconds: UInt64 = 10_000_000_000,
+        errorListener: @escaping HuanjingErrorListener = { _ in }
+    ) {
+        self.rtcManager = rtcManager
+        initialFrameInterpolationEnabled = frameInterpolationEnabled
+        self.frameInterpolationSupportChecker =
+            frameInterpolationSupportChecker
+        self.remoteFrameReadyTimeoutNanoseconds =
+            remoteFrameReadyTimeoutNanoseconds
+        self.errorListener = errorListener
+    }
+
+    /// Updates result beauty before preview and public frame output.
+    func setRemoteVideoBeauty(
+        _ options: RealtimeVideoBeautyOptions?
+    ) async throws {
+        try await remoteFramePipeline.setRemoteVideoBeauty(options)
+    }
+
+    /// Sets the independent, main-actor callback used after beauty falls back to original result pixels.
+    func setRemoteVideoBeautyErrorListener(
+        _ listener: RealtimeVideoBeautyErrorListener?
+    ) async {
+        await remoteFramePipeline.setRemoteVideoBeautyErrorListener(listener)
+    }
+
+    /// Restores beauty defaults after full media cleanup.
+    func closeBeauty() async {
+        await remoteFramePipeline.closeBeauty()
+    }
+
+    /// Updates the decoded frame source and invalidates old stream caches and waits.
+    ///
+    /// - Parameter stream: The new remote stream; `nil` clears the source.
+    ///
+    /// - Throws: An error if removing the old listener or binding the new listener fails.
+    func setRemoteStream(
+        _ stream: RemoteStream?
+    ) throws {
+        let previousStream = remoteStream
+        guard previousStream != stream else {
+            try activateRemoteFramesIfReady(reportsError: false)
+            if remoteMediaFrameDispatcher.hasListener {
+                try activateRemoteAudioIfReady()
+            }
+            return
+        }
+
+        if let previousStream {
+            try deactivateRemoteFrames(for: previousStream)
+            try deactivateRemoteAudio(for: previousStream)
+        }
+
+        remoteStream = stream
+        remoteMediaStreamID = remoteMediaFrameDispatcher.setStream(active: stream != nil)
+        refreshRenderingToken()
+        guard stream != nil else {
+            remoteView?.clearDecodedVideoPreview()
+            return
+        }
+        try activateRemoteFramesIfReady(reportsError: false)
+        if remoteMediaFrameDispatcher.hasListener {
+            try activateRemoteAudioIfReady()
+        }
+    }
+
+    /// Sets shared media output and attaches PCM only while an application requests it.
+    ///
+    /// - Parameter listener: The output handler, or `nil` to stop queued output immediately.
+    ///
+    /// - Throws: An error if the current remote PCM listener cannot be configured.
+    func setRemoteMediaFrameListener(
+        _ listener: RealtimeMediaFrameListener?
+    ) throws {
+        guard let listener else {
+            remoteMediaFrameDispatcher.setListener(nil)
+            if let activeRemoteAudioStream {
+                try deactivateRemoteAudio(for: activeRemoteAudioStream)
+            }
+            return
+        }
+        try activateRemoteAudioIfReady()
+        remoteMediaFrameDispatcher.setListener(listener)
+    }
+
+    /// Registers a video render binding for the remote track.
+    ///
+    /// - Parameters:
+    ///   - track: The remote video track to register.
+    ///   - resolvedMediaSize: The resolved local media dimensions retained for trajectory mapping.
+    ///   - interactionListener: The asynchronous callback receiving view interaction samples.
+    func registerRemoteTrack(
+        _ track: RealtimeVideoTrack,
+        resolvedMediaSize: CGSize,
+        interactionListener: @escaping RenderInteractionListener
+    ) {
+        if let previous = registeredRemoteTrack, previous !== track {
+            TrajectoryRegistry.unregister(previous)
+        }
+        registeredRemoteTrack = track
+        TrajectoryRegistry.register(
+            track,
+            binding: TrajectoryBinding(
+                listener: interactionListener,
+                resolvedMediaSize: resolvedMediaSize
+            )
+        )
+        refreshInteractionAvailability()
+        VideoRenderRegistry.register(
+            track,
+            binding: VideoRenderBinding(
+                attachHandler: { [weak self] view, contentMode in
+                    try self?.attachRemoteVideo(
+                        to: view,
+                        contentMode: contentMode
+                    )
+                },
+                detachHandler: { [weak self] _ in
+                    try self?.detachRemoteVideo()
+                }
+            )
+        )
+
+    }
+
+    /// Enables or disables remote video interpolation.
+    ///
+    /// - Parameters:
+    ///   - enabled: Whether to enable interpolation.
+    ///   - videoFormat: The expected return video format; nil before local stream creation.
+    ///
+    /// - Throws: Explicit enablement throws if the device or video format does not support interpolation.
+    func setFrameInterpolationEnabled(
+        _ enabled: Bool,
+        videoFormat: RealtimeVideoFormat?
+    ) async throws {
+        try await remoteFramePipeline.setFrameInterpolationEnabled(
+            enabled,
+            videoSize: videoFormat.map {
+                CGSize(
+                    width: $0.width,
+                    height: $0.height
+                )
+            },
+            outputToken: renderingToken
+        )
+    }
+
+    /// Waits for the first processed frame from the current remote stream that can be displayed immediately.
+    ///
+    /// - Throws: An error on cancellation, remote stream reset, or first-frame timeout.
+    func waitUntilRemoteFrameReady() async throws {
+        guard !Task.isCancelled else {
+            throw Self.remoteFrameWaitCancelledError()
+        }
+        guard remoteStream != nil else {
+            throw HuanjingError(
+                code: .rtcError,
+                message: "Remote video stream is unavailable"
+            )
+        }
+        if latestRemoteFrame != nil {
+            return
+        }
+
+        let waiterID = UUID()
+        let activeToken = renderingToken
+        let (stream, continuation) = AsyncThrowingStream<Void, any Error>.makeStream()
+        let waiter = RemoteFrameReadyWaiter(continuation: continuation)
+        remoteFrameReadyWaiters[waiterID] = waiter
+        waiter.timeoutTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await Task.sleep(
+                    nanoseconds: remoteFrameReadyTimeoutNanoseconds
+                )
+            } catch {
+                return
+            }
+            finishRemoteFrameReadyWaiter(
+                waiterID,
+                error: HuanjingError(
+                    code: .timeout,
+                    message: "Remote video first frame timed out"
+                )
+            )
+        }
+
+        try await withTaskCancellationHandler {
+            guard activeToken == renderingToken,
+                remoteStream != nil
+            else {
+                finishRemoteFrameReadyWaiter(
+                    waiterID,
+                    error: Self.remoteFrameWaitCancelledError()
+                )
+                throw Self.remoteFrameWaitCancelledError()
+            }
+            if latestRemoteFrame != nil {
+                finishRemoteFrameReadyWaiter(waiterID)
+            }
+            for try await _ in stream {
+                return
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finishRemoteFrameReadyWaiter(
+                    waiterID,
+                    error: Self.remoteFrameWaitCancelledError()
+                )
+            }
+        }
+    }
+
+    /// Unregisters remote track bindings, resets display, and waits for in-flight frame processing.
+    ///
+    /// - Parameter track: The remote track to unregister; frame processing is cleared even without a track.
+    ///
+    /// - Throws: An error if removing the RTC frame listener fails.
+    func resetRemoteTrack(
+        _ track: RealtimeVideoTrack?
+    ) async throws {
+        interactionEnabled = false
+        if let registeredRemoteTrack {
+            TrajectoryRegistry.unregister(registeredRemoteTrack)
+        }
+        registeredRemoteTrack = nil
+        if let track {
+            VideoRenderRegistry.unregister(track)
+        }
+        let result = Result { try resetRemoteVideo() }
+        await remoteFramePipeline.reset(outputToken: renderingToken)
+        try result.get()
+    }
+}
+
+private extension RenderController {
+
+    /// Binds a remote video view and immediately submits the cached valid frame.
+    ///
+    /// - Parameters:
+    ///   - view: The `HuanjingRealtimeVideoView` displaying remote video.
+    ///   - contentMode: The remote video scaling and cropping mode.
+    ///
+    /// - Throws: An error on invalid view type or remote frame listener startup failure.
+    func attachRemoteVideo(
+        to view: NSView,
+        contentMode: VideoContentMode
+    ) throws {
+        guard let videoView = view as? HuanjingRealtimeVideoView else {
+            throw HuanjingError(
+                code: .invalidConfiguration,
+                message: "Remote tracks require an HuanjingRealtimeVideoView"
+            )
+        }
+        if let remoteView, remoteView !== videoView,
+            remoteStream != nil
+        {
+            remoteView.clearDecodedVideoPreview()
+        }
+
+        remoteView = videoView
+        remoteContentMode = contentMode
+        videoView.prepareDecodedVideoPreview(contentMode: contentMode)
+        if let latestRemoteFrame {
+            videoView.displayRemoteVideoFrame(
+                latestRemoteFrame,
+                contentMode: contentMode
+            )
+        }
+        try activateRemoteFramesIfReady(reportsError: true)
+    }
+
+    /// Clears remote video display and removes the view binding.
+    ///
+    /// - Throws: None.
+    func detachRemoteVideo() throws {
+        remoteView?.clearDecodedVideoPreview()
+        self.remoteView = nil
+    }
+
+    /// Removes the remote frame listener and clears display, cache, and first-frame waits.
+    ///
+    /// - Throws: An error if removing the RTC frame listener fails.
+    func resetRemoteVideo() throws {
+        let stream = remoteStream
+        remoteStream = nil
+        remoteMediaStreamID = remoteMediaFrameDispatcher.setStream(active: false)
+        remoteContentMode = .fill
+
+        defer {
+            activeRemoteFrameStream = nil
+            activeRemoteAudioStream = nil
+            remoteView?.clearDecodedVideoPreview()
+            remoteView = nil
+            refreshRenderingToken()
+        }
+
+        if let stream {
+            var failure: (any Error)?
+            do {
+                try deactivateRemoteFrames(for: stream)
+            } catch {
+                failure = error
+            }
+
+            do {
+                try deactivateRemoteAudio(for: stream)
+            } catch {
+                failure = failure ?? error
+            }
+
+            if let failure {
+                throw failure
+            }
+        }
+    }
+
+    /// Attaches PCM without hopping each native audio callback through the main actor.
+    ///
+    /// - Throws: An error if the current result user's PCM listener cannot be attached.
+    func activateRemoteAudioIfReady() throws {
+        guard let remoteStream,
+            let streamID = remoteMediaStreamID,
+            activeRemoteAudioStream != remoteStream
+        else {
+            return
+        }
+
+        let dispatcher = remoteMediaFrameDispatcher
+        try rtcManager.setRemoteAudioFrameListener(
+            { frame in
+                dispatcher.dispatchAudio(
+                    frame,
+                    streamID: streamID
+                )
+            },
+            for: remoteStream
+        )
+        activeRemoteAudioStream = remoteStream
+    }
+
+    /// Removes one binding's PCM listener; stale captured callbacks remain token-guarded.
+    ///
+    /// - Parameter stream: The remote stream whose audio callback should be removed.
+    ///
+    /// - Throws: An error if the RTC audio callback cannot be removed.
+    func deactivateRemoteAudio(
+        for stream: RemoteStream
+    ) throws {
+        guard activeRemoteAudioStream == stream else {
+            return
+        }
+
+        defer {
+            activeRemoteAudioStream = nil
+        }
+        try rtcManager.setRemoteAudioFrameListener(
+            nil,
+            for: stream
+        )
+    }
+
+    /// Installs a decoded frame listener for the current remote stream.
+    ///
+    /// - Parameter reportsError: Whether binding failure also invokes the error callback.
+    ///
+    /// - Throws: An error if RTC frame listener configuration fails.
+    func activateRemoteFramesIfReady(
+        reportsError: Bool
+    ) throws {
+        guard let remoteStream else { return }
+        guard activeRemoteFrameStream != remoteStream else { return }
+        let outputToken = renderingToken
+        do {
+            try rtcManager.setRemoteVideoFrameListener(
+                { [weak remoteFramePipeline] frame in
+                    Task {
+                        await remoteFramePipeline?.enqueue(
+                            frame,
+                            outputToken: outputToken
+                        )
+                    }
+                },
+                for: remoteStream
+            )
+            activeRemoteFrameStream = remoteStream
+        } catch {
+            if reportsError {
+                errorListener(HuanjingError.from(error))
+            }
+            throw error
+        }
+    }
+
+    /// Removes the decoded frame listener for the matching remote stream.
+    ///
+    /// - Parameter stream: The remote stream to stop observing.
+    ///
+    /// - Throws: An error if removing the RTC frame listener fails.
+    func deactivateRemoteFrames(
+        for stream: RemoteStream
+    ) throws {
+        guard activeRemoteFrameStream == stream else { return }
+        try rtcManager.setRemoteVideoFrameListener(
+            nil,
+            for: stream
+        )
+        activeRemoteFrameStream = nil
+    }
+
+    /// Updates render validity, clears old frames, and cancels old stream first-frame waits.
+    func refreshRenderingToken() {
+        finishAllRemoteFrameReadyWaiters(
+            error: Self.remoteFrameWaitCancelledError()
+        )
+        latestRemoteFrame = nil
+        refreshInteractionAvailability()
+        renderingToken &+= 1
+        let token = renderingToken
+        Task { [remoteFramePipeline] in
+            await remoteFramePipeline.reset(outputToken: token)
+        }
+    }
+
+    /// Caches and dispatches valid final frames and reports first-frame readiness.
+    ///
+    /// - Parameters:
+    ///   - frame: The remote video frame after interpolation and other processing.
+    ///   - outputToken: The frame's render generation identifier.
+    func displayRemoteFrame(
+        _ frame: RealtimeVideoFrame,
+        outputToken: UInt64
+    ) {
+        guard outputToken == renderingToken else { return }
+        let wasWaiting = latestRemoteFrame == nil
+        latestRemoteFrame = frame
+        if wasWaiting { refreshInteractionAvailability() }
+        finishAllRemoteFrameReadyWaiters()
+        if let remoteMediaStreamID {
+            remoteMediaFrameDispatcher.dispatchVideo(
+                frame,
+                streamID: remoteMediaStreamID
+            )
+        }
+        if let remoteView {
+            remoteView.displayRemoteVideoFrame(
+                frame,
+                contentMode: remoteContentMode
+            )
+        }
+    }
+
+    /// Ends a first-frame wait and cancels its timeout task.
+    ///
+    /// - Parameters:
+    ///   - waiterID: The wait identifier to finish.
+    ///   - error: The wait failure reason; `nil` means the first frame is ready.
+    func finishRemoteFrameReadyWaiter(
+        _ waiterID: UUID,
+        error: HuanjingError? = nil
+    ) {
+        guard
+            let waiter = remoteFrameReadyWaiters.removeValue(
+                forKey: waiterID
+            )
+        else {
+            return
+        }
+        waiter.timeoutTask?.cancel()
+        if let error {
+            waiter.continuation.finish(throwing: error)
+        } else {
+            waiter.continuation.yield()
+            waiter.continuation.finish()
+        }
+    }
+
+    /// Ends all current first-frame waits.
+    ///
+    /// - Parameter error: The wait failure reason; `nil` means the first frame is ready.
+    func finishAllRemoteFrameReadyWaiters(
+        error: HuanjingError? = nil
+    ) {
+        let waiterIDs = Array(remoteFrameReadyWaiters.keys)
+        for waiterID in waiterIDs {
+            finishRemoteFrameReadyWaiter(
+                waiterID,
+                error: error
+            )
+        }
+    }
+
+    /// Creates a remote first-frame wait cancellation error.
+    ///
+    /// - Returns: The SDK error representing a cancelled first-frame wait.
+    static func remoteFrameWaitCancelledError() -> HuanjingError {
+        HuanjingError(
+            code: .cancelled,
+            message: "Remote video first frame wait was cancelled"
+        )
+    }
+}

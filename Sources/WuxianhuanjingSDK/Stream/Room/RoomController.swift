@@ -1,0 +1,550 @@
+//
+//  RoomController.swift
+//  WuxianhuanjingSDK
+//
+//  Copyright (c) 2026 深圳市无限幻境科技有限公司
+//
+
+import Foundation
+
+/// Manages RTC room lifecycle, heartbeat, and generation signals.
+actor RoomController: RoomControlling {
+
+    /// The RTC manager.
+    private let rtcManager: any RtcManaging
+
+    /// The room signaling heartbeat.
+    private let heartbeat: RoomHeartbeat
+
+    /// The shared startup timing recorder.
+    private let timing: RealtimeTiming
+
+    /// The room connection phase.
+    private var state = State.idle
+
+    /// The shared pending room leave operation.
+    private var leaveOperation: LeaveOperation?
+
+    /// Handles logical retries independently of the RTC packet queue.
+    private var commands: RoomCommandController
+
+    /// The retry clock retained when a new room gets a fresh scheduler.
+    private let commandSleep: @Sendable (UInt64) async throws -> Void
+
+    /// The HTTP submission retained when a joined room gets a fresh command scheduler.
+    private let relayMessage: (@Sendable (String) async throws -> Void)?
+
+    /// Whether each joined room schedules background RTC retries.
+    private let retryCommands: Bool
+
+    /// Decodes receipts and provider fragments on the room actor.
+    private var decoder = RoomMessageDecoder()
+
+    /// Rejects messages captured before a leave or reconnect boundary.
+    private var roomOperationID: UUID?
+
+    /// The expected service sender assigned by the session.
+    private var botID: String?
+
+    /// Creates a room controller.
+    ///
+    /// - Parameters:
+    ///   - rtcManager: The underlying RTC manager.
+    ///   - timing: The shared realtime startup timing recorder.
+    ///   - commandSleep: The background retry sleeper, with delays in nanoseconds.
+    ///   - relayMessage: The optional HTTP submission for complete generation controls.
+    ///   - retryCommands: Whether the model supports background RTC retries.
+    init(
+        rtcManager: any RtcManaging,
+        timing: RealtimeTiming = RealtimeTiming(),
+        commandSleep: @escaping @Sendable (UInt64) async throws -> Void = {
+            try await Task.sleep(nanoseconds: $0)
+        },
+        relayMessage: (@Sendable (String) async throws -> Void)? = nil,
+        retryCommands: Bool = true
+    ) {
+        self.rtcManager = rtcManager
+        self.commandSleep = commandSleep
+        self.relayMessage = relayMessage
+        self.retryCommands = retryCommands
+        commands = Self.makeCommands(
+            rtcManager: rtcManager,
+            sleep: commandSleep,
+            relayMessage: relayMessage,
+            retryCommands: retryCommands
+        )
+        heartbeat = RoomHeartbeat(rtcManager: rtcManager)
+        self.timing = timing
+    }
+
+    /// Joins the realtime room and checks connection validity across asynchronous boundaries.
+    ///
+    /// - Parameters:
+    ///   - connection: The server-assigned RTC connection information.
+    ///   - ensureActive: The callback checking current connection validity.
+    ///
+    /// - Throws: An error on invalid room state, RTC join failure, timeout, or cancellation.
+    func join(
+        connection: RealtimeSessionConnection,
+        ensureActive: @escaping @Sendable () throws -> Void
+    ) async throws {
+        do {
+            try ensureActive()
+        } catch {
+            throw HuanjingError.from(error)
+        }
+        guard case .idle = state, leaveOperation == nil else {
+            throw HuanjingError(
+                code: .invalidConfiguration,
+                message: "Leave the current RTC room before joining another one"
+            )
+        }
+
+        let operationID = UUID()
+        commands = Self.makeCommands(
+            rtcManager: rtcManager,
+            sleep: commandSleep,
+            relayMessage: relayMessage,
+            retryCommands: retryCommands
+        )
+        state = .joining(id: operationID)
+        heartbeat.stop()
+
+        do {
+            timing.beginRoomJoin()
+            try await rtcManager.joinRoom(
+                configuration: RoomJoinConfiguration(
+                    roomID: connection.roomID,
+                    userID: connection.userID,
+                    token: connection.token
+                )
+            )
+            timing.finishRoomJoin()
+            try ensureActive()
+            guard case .joining(let currentID) = state,
+                currentID == operationID,
+                leaveOperation == nil
+            else {
+                throw HuanjingError(
+                    code: .cancelled,
+                    message: "RTC room join was cancelled"
+                )
+            }
+
+            state = .joined(userID: connection.userID)
+            roomOperationID = operationID
+            let expectedBotID = connection.botName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            botID = expectedBotID?.isEmpty == false ? expectedBotID : nil
+            rtcManager.setRoomMessageListener { [weak self] sender, data in
+                Task {
+                    await self?.handleIncomingMessage(
+                        sender: sender,
+                        data: data,
+                        operationID: operationID
+                    )
+                }
+            }
+            heartbeat.start(userID: connection.userID)
+        } catch {
+            if case .joining(let currentID) = state,
+                currentID == operationID,
+                leaveOperation == nil
+            {
+                state = .leaving
+                heartbeat.stop()
+                await rtcManager.leaveRoom()
+                if case .leaving = state {
+                    state = .idle
+                }
+            }
+            throw HuanjingError.from(error)
+        }
+    }
+
+    /// Stops room heartbeats and leaves the current RTC room.
+    func leave() async {
+        if let leaveOperation {
+            await leaveOperation.task.value
+            return
+        }
+        guard state.hasRoomResources else {
+            return
+        }
+
+        let operationID = UUID()
+        let task = Task { [weak self] in
+            guard let self else {
+                return
+            }
+            await self.performLeave(operationID: operationID)
+        }
+        leaveOperation = LeaveOperation(
+            id: operationID,
+            task: task
+        )
+        await task.value
+    }
+
+    /// Sends a generation start command and schedules receipt retries in the background.
+    ///
+    /// - Parameters:
+    ///   - taskID: The generation task identifier.
+    ///   - videoFormat: The server generation format.
+    ///   - targetSize: The returned dimensions, or `nil` to retain generation dimensions.
+    ///   - context: The generation conditions.
+    ///   - faceRestoration: Whether to restore the original face.
+    ///   - paddingContain: Whether to preserve input aspect ratio within the canvas.
+    ///
+    /// - Throws: An error if the room is not ready or signaling encoding or enqueueing fails.
+    func startGeneration(
+        taskID: String,
+        videoFormat: RealtimeVideoFormat,
+        targetSize: CGSize? = nil,
+        context: RealtimeContext,
+        faceRestoration: Bool = false,
+        paddingContain: Bool = false
+    ) async throws {
+        let userID = try requireUserID()
+        let sending = try await commands.send(
+            kind: .start,
+            taskID: taskID,
+            createMessage: { xid in
+                try RoomEvent.start(
+                    userID: userID,
+                    taskID: taskID,
+                    videoFormat: videoFormat,
+                    targetSize: targetSize,
+                    context: context,
+                    faceRestoration: faceRestoration,
+                    paddingContain: paddingContain,
+                    xid: xid
+                )
+            }
+        )
+        try await waitForCommand(sending)
+    }
+
+    /// Sends a generation condition update and replaces older condition retries for its task.
+    ///
+    /// - Parameters:
+    ///   - taskID: The generation task identifier.
+    ///   - videoFormat: The server generation format.
+    ///   - targetSize: The returned dimensions, or `nil` to retain generation dimensions.
+    ///   - context: The generation conditions.
+    ///   - faceRestoration: Whether to restore the original face.
+    ///   - paddingContain: Whether to preserve input aspect ratio within the canvas.
+    ///
+    /// - Throws: An error if the room is not ready, the call is cancelled, or encoding or
+    ///   enqueueing fails.
+    func changeGenerationCondition(
+        taskID: String,
+        videoFormat: RealtimeVideoFormat,
+        targetSize: CGSize? = nil,
+        context: RealtimeContext,
+        faceRestoration: Bool = false,
+        paddingContain: Bool = false
+    ) async throws {
+        try Task.checkCancellation()
+        let userID = try requireUserID()
+        let sending = try await commands.send(
+            kind: .changeCondition,
+            taskID: taskID,
+            createMessage: { xid in
+                try RoomEvent.changeCondition(
+                    userID: userID,
+                    taskID: taskID,
+                    videoFormat: videoFormat,
+                    targetSize: targetSize,
+                    context: context,
+                    faceRestoration: faceRestoration,
+                    paddingContain: paddingContain,
+                    xid: xid
+                )
+            }
+        )
+        try await waitForCommand(sending)
+    }
+
+    /// Adjusts return dimensions for the current generation task.
+    ///
+    /// - Parameters:
+    ///   - taskID: The current generation task identifier.
+    ///   - targetSize: The returned integer-pixel dimensions.
+    ///   - ensureActive: Checks current configuration operation validity before sending.
+    ///
+    /// - Throws: An error on cancellation, unready room, or signal send failure.
+    func changeTargetSize(
+        taskID: String,
+        targetSize: CGSize,
+        ensureActive: @escaping @Sendable () throws -> Void
+    ) async throws {
+        try ensureActive()
+        let userID = try requireUserID()
+        let sending = try await commands.send(
+            kind: .changeTargetSize,
+            taskID: taskID,
+            createMessage: { xid in
+                try RoomEvent.changeTargetSize(
+                    userID: userID,
+                    taskID: taskID,
+                    targetSize: targetSize,
+                    xid: xid
+                )
+            },
+            ensureCurrent: ensureActive
+        )
+        try await waitForCommand(sending)
+    }
+
+    /// Enqueues a stop signal if the room and task are active.
+    ///
+    /// - Parameter taskID: The generation task to stop.
+    ///
+    /// - Throws: An error if stop signaling cannot be encoded or enqueued.
+    func stopGeneration(
+        taskID: String
+    ) async throws {
+        await cancelGenerationCommands(taskID: taskID)
+        guard !taskID.isEmpty,
+            case .joined(let userID) = state
+        else {
+            return
+        }
+
+        try send(
+            RoomEvent.stop(
+                userID: userID,
+                taskID: taskID
+            ),
+            discardPending: true
+        )
+    }
+
+    /// Submits a generation task's trajectory.
+    ///
+    /// - Parameters:
+    ///   - taskID: The receiving task identifier. Empty identifiers are ignored.
+    ///   - points: The normalized media points in `[0, 1]`. Empty arrays are ignored.
+    ///
+    /// - Throws: An error if the room is not ready or trajectory encoding or enqueueing fails.
+    func sendTracks(
+        taskID: String,
+        points: [RealtimePoint]
+    ) throws {
+        try Task.checkCancellation()
+        guard !taskID.isEmpty, !points.isEmpty else {
+            return
+        }
+
+        try send(
+            RoomEvent.tracks(
+                userID: try requireUserID(),
+                taskID: taskID,
+                points: points
+            ),
+            replacingPendingMessage: "tracks:\(taskID)"
+        )
+    }
+
+    /// Cancels old command attempts before media cleanup can suspend.
+    func cancelGenerationCommands(
+        taskID: String
+    ) async {
+        await commands.cancel(taskID: taskID.isEmpty ? nil : taskID)
+    }
+
+    /// Accepts only current-room receipts from the expected generation user.
+    private func handleIncomingMessage(
+        sender: String,
+        data: Data,
+        operationID: UUID
+    ) async {
+        guard roomOperationID == operationID, case .joined(let userID) = state,
+            sender != userID, botID == nil || sender == botID,
+            let message = decoder.decode(sender: sender, data: data),
+            message.targetUserID == nil || message.targetUserID == userID,
+            message.event == "xid_ack", let xid = message.xid, let count = message.count
+        else {
+            return
+        }
+        await commands.acknowledge(
+            xid: xid,
+            count: count
+        )
+    }
+
+    /// Forwards caller cancellation to unsent fragments and scheduled retries.
+    private func waitForCommand(
+        _ sending: Task<Void, any Error>
+    ) async throws {
+        do {
+            try await withTaskCancellationHandler {
+                try await RtcMessageQueue.waitForCompletion(of: sending)
+            } onCancel: {
+                sending.cancel()
+            }
+        } catch is CancellationError {
+            throw HuanjingError(code: .cancelled, message: "RTC command was cancelled")
+        }
+    }
+}
+
+private extension RoomController {
+
+    /// Creates independent command state for each joined room lifetime.
+    static func makeCommands(
+        rtcManager: any RtcManaging,
+        sleep: @escaping @Sendable (UInt64) async throws -> Void,
+        relayMessage: (@Sendable (String) async throws -> Void)?,
+        retryCommands: Bool
+    ) -> RoomCommandController {
+        RoomCommandController(
+            sendMessage: { message in
+                HuanjingLogger.room.debug(message: Self.formatSignalLog(message))
+                rtcManager.discardPendingMessages(key: nil)
+                return try rtcManager.sendRoomMessage(
+                    message,
+                    reportFailure: false,
+                    replacingPendingMessage: nil
+                )
+            },
+            sleep: sleep,
+            relayMessage: relayMessage,
+            retryCommands: retryCommands
+        )
+    }
+
+    /// The room connection and departure lifecycle phase.
+    enum State {
+
+        /// The room has not been joined.
+        case idle
+
+        /// The room is joining with an operation identifier.
+        case joining(id: UUID)
+
+        /// The room is joined with a local user identifier.
+        case joined(userID: String)
+
+        /// The room is leaving.
+        case leaving
+
+        /// Whether the phase retains room resources requiring cleanup.
+        var hasRoomResources: Bool {
+            switch self {
+            case .idle, .leaving:
+                false
+            case .joining, .joined:
+                true
+            }
+        }
+    }
+
+    /// Records a cleanup task shared by repeated leave calls.
+    struct LeaveOperation {
+
+        /// The leave operation identifier.
+        let id: UUID
+
+        /// The shared leave task.
+        let task: Task<Void, Never>
+    }
+
+    /// Stops room heartbeats and completes the current departure operation.
+    ///
+    /// - Parameter operationID: The operation identifier validating the departure task.
+    func performLeave(
+        operationID: UUID
+    ) async {
+        state = .idle
+        roomOperationID = nil
+        botID = nil
+        rtcManager.setRoomMessageListener(nil)
+        decoder.reset()
+        await commands.close()
+        heartbeat.stop()
+        await rtcManager.leaveRoom()
+
+        if leaveOperation?.id == operationID {
+            leaveOperation = nil
+        }
+    }
+
+    /// Submits room signaling and logs its contents.
+    ///
+    /// - Parameters:
+    ///   - message: The complete JSON room message.
+    ///   - key: The key replacing older, unsent messages with the same key.
+    ///   - discardPending: Whether to first discard unsent trajectories.
+    ///
+    /// - Throws: An SDK error if signaling submission fails.
+    func send(
+        _ message: String,
+        replacingPendingMessage key: String? = nil,
+        discardPending: Bool = false
+    ) throws {
+        do {
+            if discardPending {
+                rtcManager.discardPendingMessages(key: nil)
+            }
+            _ = try rtcManager.sendRoomMessage(
+                message,
+                reportFailure: true,
+                replacingPendingMessage: key
+            )
+        } catch {
+            throw HuanjingError.from(error)
+        }
+
+        HuanjingLogger.room.debug(
+            message: Self.formatSignalLog(message)
+        )
+    }
+
+    /// Formats room signals into readable send logs.
+    ///
+    /// - Parameter message: The original room signal text.
+    ///
+    /// - Returns: The event type and JSON body log; preserves the original text if parsing fails.
+    static func formatSignalLog(
+        _ message: String
+    ) -> String {
+        guard let data = message.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data),
+            let event = object as? [String: Any],
+            let formattedData = try? JSONSerialization.data(
+                withJSONObject: event,
+                options: [.prettyPrinted, .sortedKeys]
+            ),
+            let formattedMessage = String(
+                data: formattedData,
+                encoding: .utf8
+            )
+        else {
+            return "发送房间信令 (Outbound Room Signaling)\n└─ \(HuanjingLogger.localized("内容：", "Content: "))\(message)"
+        }
+
+        let eventType = event["event"] as? String ?? "unknown"
+        let indentedMessage = formattedMessage.replacingOccurrences(
+            of: "\n",
+            with: "\n   "
+        )
+        return "发送房间信令 (Outbound Room Signaling)\n" + "├─ \(HuanjingLogger.localized("类型：", "Type: "))\(eventType)\n"
+            + "└─ \(HuanjingLogger.localized("内容：", "Content: "))\n" + "   \(indentedMessage)"
+    }
+
+    /// Gets the local user identifier of a connected room.
+    ///
+    /// - Returns: The local RTC user account.
+    ///
+    /// - Throws: An error if the room is not connected.
+    func requireUserID() throws -> String {
+        guard case .joined(let userID) = state else {
+            throw HuanjingError(
+                code: .rtcError,
+                message: "RTC room is not joined"
+            )
+        }
+        return userID
+    }
+}
